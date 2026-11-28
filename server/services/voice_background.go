@@ -53,6 +53,7 @@ type PythonEvent struct {
     Text           string  `json:"text,omitempty"`
     AudioDuration  float64 `json:"audio_duration,omitempty"`
     ProcessingTime float64 `json:"processing_time,omitempty"`
+    Clip           string  `json:"clip,omitempty"`
     Timestamp      float64 `json:"timestamp"`
 }
 
@@ -608,11 +609,17 @@ func (vr *VoiceRunner) run() {
         if p := os.Getenv("PYTHON_BIN"); p != "" {
             pythonBin = p
         }
+        // Save a clip of the audio leading up to every wake trigger, for debugging false positives
+        triggerDir := config.GetDataPath("wake-triggers")
+        if abs, err := filepath.Abs(triggerDir); err == nil {
+            triggerDir = abs
+        }
         py = exec.Command(pythonBin, "-u", wakeListenerScript,
             "--file", outPath,
             "--whisper-model", vr.config.WhisperModel,
             "--whisper-device", vr.config.WhisperDevice,
-            "--compute-type", vr.config.ComputeType)
+            "--compute-type", vr.config.ComputeType,
+            "--trigger-dir", triggerDir)
         py.Stderr = os.Stderr
 
         if os.Getenv("DEBUG_PYTHON") != "" {
@@ -656,6 +663,9 @@ func (vr *VoiceRunner) run() {
                 switch event.Type {
                 case "wakeword":
                     utils.Debug(fmt.Sprintf("WAKE WORD DETECTED: %s (score: %.3f)", event.Label, event.Score))
+                    if event.Clip != "" {
+                        utils.Log(fmt.Sprintf("Wake trigger clip saved: %s", event.Clip))
+                    }
                     PlayAudioFile("request-arnav-geddada.wav")
                     if vr.callbacks.OnWakeWordDetected != nil {
                         vr.callbacks.OnWakeWordDetected(event.Label, event.Score)

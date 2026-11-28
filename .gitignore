@@ -9,3 +9,6 @@ docker-compose.dev.yml
 .venv
 __pycache__
 .env
+# local audio recordings
+*.wav
+!server/assets/voice/*.wav

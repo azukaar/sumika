@@ -8,6 +8,7 @@ import sys
 import select
 import json
 import io
+import wave
 from collections import deque
 from enum import Enum
 
@@ -41,6 +42,7 @@ class RestartableFileReader:
         self.f = None
         self.leftover = b''
         self.restart_requested = False
+        self.on_restart = None
         self.open_file()
     
     def open_file(self):
@@ -64,6 +66,8 @@ class RestartableFileReader:
             }
             print(json.dumps(restart_event), flush=True)
             self.open_file()
+            if self.on_restart:
+                self.on_restart()
             
             # Send listening_start event after restart to track restart time
             listening_restart_event = {
@@ -278,6 +282,67 @@ class SpeechProcessor:
             return False
         return (time.time() - self.last_transcription_time) < self.cooldown_period
 
+class TriggerRecorder:
+    """Keeps the last few seconds of audio and saves them whenever the wake word fires,
+    so false triggers can be listened to and re-scored offline."""
+
+    PRE_ROLL_SECONDS = 4
+    MAX_CLIPS = 100
+
+    def __init__(self, out_dir):
+        self.out_dir = out_dir
+        n = int(self.PRE_ROLL_SECONDS * 1000 / FRAME_MS)
+        self.frames = deque(maxlen=n)
+        self.scores = deque(maxlen=n)
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+
+    def add(self, samples, score):
+        """score is None for frames the wake model did not score (e.g. while listening)."""
+        self.frames.append(samples)
+        self.scores.append(None if score is None else round(float(score), 4))
+
+    def clear(self):
+        self.frames.clear()
+        self.scores.clear()
+
+    def save(self, label, score, threshold):
+        if not self.out_dir or not self.frames:
+            return None
+        try:
+            ts = time.time()
+            base = time.strftime("%Y%m%d-%H%M%S", time.localtime(ts)) + f"-{int(ts * 1000) % 1000:03d}_{score:.2f}"
+            wav_path = os.path.join(self.out_dir, base + ".wav")
+            with wave.open(wav_path, "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(SAMPLE_BYTES)
+                w.setframerate(SR)
+                w.writeframes(np.concatenate(list(self.frames)).astype(np.int16).tobytes())
+            with open(os.path.join(self.out_dir, base + ".json"), "w") as f:
+                json.dump({
+                    "timestamp": ts,
+                    "label": label,
+                    "score": round(float(score), 4),
+                    "threshold": threshold,
+                    "frame_ms": FRAME_MS,
+                    "frame_scores": list(self.scores),  # one per frame of the wav, oldest first
+                }, f)
+            self._prune()
+            return wav_path
+        except Exception as e:
+            print(f"[trigger_recorder] save failed: {e}", file=sys.stderr, flush=True)
+            return None
+
+    def _prune(self):
+        clips = sorted(f for f in os.listdir(self.out_dir) if f.endswith(".wav"))
+        for old in clips[:-self.MAX_CLIPS]:
+            for ext in (".wav", ".json"):
+                try:
+                    os.remove(os.path.join(self.out_dir, old[:-4] + ext))
+                except FileNotFoundError:
+                    pass
+
+
 def tail_wav_bytes(reader):
     """Yield successive 80 ms chunks using RestartableFileReader"""
     while True:
@@ -317,6 +382,7 @@ def main():
     ap.add_argument('--whisper-model', default="base", help='Whisper model to use (tiny, base, small, medium, large-v1, large-v2, large-v3, turbo)')
     ap.add_argument('--whisper-device', default="cpu", help='Device for Whisper (cpu/cuda)')
     ap.add_argument('--compute-type', default="int8", help='Compute type for Whisper (int8, int16, float16, float32)')
+    ap.add_argument('--trigger-dir', default="", help='If set, save a clip of the audio leading up to each wake word trigger here')
     args = ap.parse_args()
 
     if not os.path.exists(args.file):
@@ -368,6 +434,10 @@ def main():
 
     # Create file reader and start stdin monitor
     reader = RestartableFileReader(args.file)
+    trigger_recorder = TriggerRecorder(args.trigger_dir)
+    reader.on_restart = trigger_recorder.clear
+    if args.trigger_dir:
+        print(f"[wake_listener] Saving wake trigger clips to {args.trigger_dir}", file=sys.stderr, flush=True)
     print("[main] Starting stdin monitor thread", file=sys.stderr)
     stdin_thread = threading.Thread(target=stdin_monitor, args=(reader,), daemon=True)
     stdin_thread.start()
@@ -382,6 +452,9 @@ def main():
             # Reset wake word model's internal buffers so it can detect immediately
             wake_model.reset()
         
+        if speech_processor.state != ListenerState.WAKE_WORD_DETECTION:
+            trigger_recorder.add(samples, None)
+
         # Only check for wake words when in wake word detection state and not in cooldown
         if speech_processor.state == ListenerState.WAKE_WORD_DETECTION and not speech_processor.is_in_cooldown():
             # NOTE: openWakeWord accepts 16 kHz 16-bit PCM frames; multiples of 80 ms recommended.
@@ -395,7 +468,10 @@ def main():
                 try:
                     frame_scores = preds[-1]
                 except Exception:
+                    trigger_recorder.add(samples, None)
                     continue
+
+            trigger_recorder.add(samples, max(frame_scores.values(), default=0.0))
 
             # Send any activations above threshold as JSON
             triggered = [(k, v) for k, v in frame_scores.items() if v >= args.threshold]
@@ -404,19 +480,23 @@ def main():
                     # Wake word detected, start listening for speech
                     listening_event = speech_processor.start_listening()
                     print(json.dumps(listening_event), flush=True)
-                    
+
                     wake_event = {
                         "type": "wakeword",
                         "label": str(label),
                         "score": round(float(score), 3),
                         "timestamp": time.time()
                     }
+                    clip_path = trigger_recorder.save(str(label), float(score), args.threshold)
+                    if clip_path:
+                        wake_event["clip"] = clip_path
                     print(json.dumps(wake_event), flush=True)
                     break  # Only process first wake word detection
         elif speech_processor.state == ListenerState.WAKE_WORD_DETECTION and speech_processor.is_in_cooldown():
             # During cooldown, still feed frames to wake word model to clear its internal state
             # but ignore the results to prevent false triggers
             _ = wake_model.predict(samples)
+            trigger_recorder.add(samples, None)
 
 
 if __name__ == "__main__":

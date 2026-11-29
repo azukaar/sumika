@@ -15,8 +15,8 @@ from enum import Enum
 # pip install openwakeword faster-whisper librosa
 print("[wake_listener] Loading models...", file=sys.stderr, flush=True)
 from openwakeword.model import Model
-from faster_whisper import WhisperModel
 import librosa
+# faster_whisper is imported lazily in SpeechProcessor: not needed with --wake-only
 print("[wake_listener] Models loaded", file=sys.stderr, flush=True)
 
 FRAME_MS = 80                   # preferred frame duration
@@ -94,7 +94,11 @@ class RestartableFileReader:
 
 class SpeechProcessor:
     def __init__(self, whisper_model="base", device="cpu", compute_type="int8"):
-        self.whisper_model = WhisperModel(whisper_model, device=device, compute_type=compute_type)
+        """whisper_model=None disables local transcription (wake-only mode)."""
+        self.whisper_model = None
+        if whisper_model:
+            from faster_whisper import WhisperModel
+            self.whisper_model = WhisperModel(whisper_model, device=device, compute_type=compute_type)
         self.audio_buffer = deque(maxlen=int(AUDIO_BUFFER_SIZE // FRAME_BYTES))
         self.state = ListenerState.WAKE_WORD_DETECTION
         self.silence_start_time = None
@@ -464,6 +468,8 @@ def main():
     ap.add_argument('--whisper-model', default="base", help='Whisper model to use (tiny, base, small, medium, large-v1, large-v2, large-v3, turbo)')
     ap.add_argument('--whisper-device', default="cpu", help='Device for Whisper (cpu/cuda)')
     ap.add_argument('--compute-type', default="int8", help='Compute type for Whisper (int8, int16, float16, float32)')
+    ap.add_argument('--wake-only', action='store_true',
+                    help='Only report wake words; skip local Whisper transcription (the conversation is handled elsewhere, e.g. OpenAI Realtime)')
     ap.add_argument('--trigger-dir', default="", help='If set, save a clip of the audio leading up to each wake word trigger here')
     args = ap.parse_args()
 
@@ -506,13 +512,17 @@ def main():
     )
     print("[wake_listener] Wake word model loaded", file=sys.stderr, flush=True)
 
-    print(f"[wake_listener] Loading Whisper model '{args.whisper_model}' on {args.whisper_device}...", file=sys.stderr, flush=True)
+    if args.wake_only:
+        print("[wake_listener] Wake-only mode: local Whisper transcription disabled", file=sys.stderr, flush=True)
+    else:
+        print(f"[wake_listener] Loading Whisper model '{args.whisper_model}' on {args.whisper_device}...", file=sys.stderr, flush=True)
     speech_processor = SpeechProcessor(
-        whisper_model=args.whisper_model,
+        whisper_model=None if args.wake_only else args.whisper_model,
         device=args.whisper_device,
         compute_type=args.compute_type
     )
-    print("[wake_listener] Whisper model loaded", file=sys.stderr, flush=True)
+    if not args.wake_only:
+        print("[wake_listener] Whisper model loaded", file=sys.stderr, flush=True)
 
     # Create file reader and start stdin monitor
     reader = RestartableFileReader(args.file)
@@ -524,6 +534,7 @@ def main():
     def on_reader_restart():
         trigger_recorder.clear()
         wake_gate.reset()
+        wake_model.reset()  # don't carry audio context from before the restart into new detections
     reader.on_restart = on_reader_restart
     if args.trigger_dir:
         print(f"[wake_listener] Saving wake trigger clips to {args.trigger_dir}", file=sys.stderr, flush=True)
@@ -572,9 +583,13 @@ def main():
             gate_extra = {"patience": wake_gate.patience,
                           "vad_threshold": args.vad if wake_gate.vad is not None else None}
             if decision == "trigger":
-                # Wake word detected, start listening for speech
-                listening_event = speech_processor.start_listening()
-                print(json.dumps(listening_event), flush=True)
+                if args.wake_only:
+                    # Conversation happens elsewhere: stay in wake detection, with the usual cooldown
+                    speech_processor.last_transcription_time = time.time()
+                else:
+                    # Wake word detected, start listening for speech
+                    listening_event = speech_processor.start_listening()
+                    print(json.dumps(listening_event), flush=True)
 
                 wake_event = {
                     "type": "wakeword",

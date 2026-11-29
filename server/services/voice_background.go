@@ -530,8 +530,9 @@ func (vr *VoiceRunner) startOpenAISession(apiKey string, restartPython func(), r
     vr.setActiveSession(session)
     defer vr.setActiveSession(nil)
 
-    // Prevent Python from doing its own transcription during the session.
-    restartPython()
+    // Drop the audio recorded before the session so the listener doesn't re-read it (and re-detect
+    // the same wake word) when it restarts; mic audio goes to OpenAI until the session ends.
+    resetFile()
 
     // Start 24 kHz playback for the AI's spoken responses.
     go startOpenAIPlayback(session.audioOut, session.Done(), session.echoCanceller)
@@ -686,6 +687,10 @@ func (vr *VoiceRunner) run() {
             "--whisper-device", vr.config.WhisperDevice,
             "--compute-type", vr.config.ComputeType,
             "--trigger-dir", triggerDir)
+        if useOpenAI {
+            // OpenAI Realtime handles the conversation; local Whisper would only burn CPU on the odroid
+            py.Args = append(py.Args, "--wake-only")
+        }
         py.Stderr = os.Stderr
 
         if os.Getenv("DEBUG_PYTHON") != "" {

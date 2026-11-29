@@ -48,6 +48,10 @@ type VoiceConfig struct {
 	ComputeType            string  `json:"compute_type"`
 	InputDevice            string  `json:"input_device"`
 	OutputDevice           string  `json:"output_device"`
+	// Device names are what we actually match on: ALSA ids (e.g. ":1,0") follow card numbering,
+	// which changes whenever USB devices are replugged or enumerate in a different order.
+	InputDeviceName        string  `json:"input_device_name,omitempty"`
+	OutputDeviceName       string  `json:"output_device_name,omitempty"`
 	WakeThreshold          float64 `json:"wake_threshold"`
 	EchoCancellation bool `json:"echo_cancellation"`
 }
@@ -213,9 +217,11 @@ func loadFromEnvironment(config *Config) {
 	}
 	if inputDevice := os.Getenv("SUMIKA_INPUT_DEVICE"); inputDevice != "" {
 		config.Voice.InputDevice = inputDevice
+		config.Voice.InputDeviceName = "" // env id/name wins over the name saved from the UI
 	}
 	if outputDevice := os.Getenv("SUMIKA_OUTPUT_DEVICE"); outputDevice != "" {
 		config.Voice.OutputDevice = outputDevice
+		config.Voice.OutputDeviceName = ""
 	}
 	if threshold := os.Getenv("SUMIKA_WAKE_THRESHOLD"); threshold != "" {
 		if t, err := strconv.ParseFloat(threshold, 64); err == nil {

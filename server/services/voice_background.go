@@ -10,7 +10,9 @@ import (
     "os"
     "os/exec"
     "path/filepath"
+    "strings"
     "sync"
+    "sync/atomic"
     "time"
 
     malgo "github.com/gen2brain/malgo"
@@ -57,26 +59,90 @@ type PythonEvent struct {
     Timestamp      float64 `json:"timestamp"`
 }
 
-// findAudioDevice finds an audio device by ID string from the available devices
-func findAudioDevice(ctx *malgo.AllocatedContext, deviceIDStr string, deviceType malgo.DeviceType) (*malgo.DeviceInfo, error) {
-    if deviceIDStr == "default" || deviceIDStr == "" {
+// findAudioDevice finds the configured audio device.
+// The name is matched first because ALSA ids (":1,0") follow card numbering, which changes when
+// USB devices are replugged; if a name is stored but that device is absent we refuse to fall back
+// to the id, since that id may now belong to another device (e.g. the speaker instead of the mic).
+// Without a stored name (older configs, env overrides) the id is matched, then tried as a name.
+func findAudioDevice(ctx *malgo.AllocatedContext, deviceIDStr, deviceName string, deviceType malgo.DeviceType) (*malgo.DeviceInfo, error) {
+    if (deviceIDStr == "default" || deviceIDStr == "") && deviceName == "" {
         return nil, errors.New("default device")
     }
-    
+
     devices, err := ctx.Devices(deviceType)
     if err != nil {
         return nil, err
     }
-    
-    // Match device by ID string
+
+    if deviceName != "" {
+        for _, device := range devices {
+            if device.Name() == deviceName {
+                return &device, nil
+            }
+        }
+        return nil, fmt.Errorf("device %q not connected", deviceName)
+    }
+
     for _, device := range devices {
-        deviceIDString := fmt.Sprintf("%v", device.ID)
-        if deviceIDString == deviceIDStr {
+        if fmt.Sprintf("%v", device.ID) == deviceIDStr {
             return &device, nil
         }
     }
-    
+
+    // Allow SUMIKA_INPUT_DEVICE / SUMIKA_OUTPUT_DEVICE to name a device, e.g. "TONOR"
+    for _, device := range devices {
+        if strings.Contains(strings.ToLower(device.Name()), strings.ToLower(deviceIDStr)) {
+            return &device, nil
+        }
+    }
+
     return nil, errors.New("device not found")
+}
+
+// CurrentDeviceID returns the id the named device has right now, or fallbackID if it is not connected.
+func CurrentDeviceID(deviceName, fallbackID string, capture bool) string {
+    if deviceName == "" {
+        return fallbackID
+    }
+    var devices []types.AudioDevice
+    var err error
+    if capture {
+        devices, err = getAudioInputDevices()
+    } else {
+        devices, err = getAudioOutputDevices()
+    }
+    if err != nil {
+        return fallbackID
+    }
+    for _, d := range devices {
+        if d.ID != "default" && d.Name == deviceName {
+            return d.ID
+        }
+    }
+    return fallbackID
+}
+
+// DeviceNameForID returns the name of the device currently at deviceID, or fallbackName if none is.
+func DeviceNameForID(deviceID, fallbackName string, capture bool) string {
+    if deviceID == "" || deviceID == "default" {
+        return ""
+    }
+    var devices []types.AudioDevice
+    var err error
+    if capture {
+        devices, err = getAudioInputDevices()
+    } else {
+        devices, err = getAudioOutputDevices()
+    }
+    if err != nil {
+        return fallbackName
+    }
+    for _, d := range devices {
+        if d.ID == deviceID {
+            return d.Name
+        }
+    }
+    return fallbackName
 }
 
 // getExecutableDir returns the directory of the current executable
@@ -211,9 +277,9 @@ func PlayWAVFile(filename string) error {
     
     // Get voice config and set specific output device if configured
     cfg := config.GetConfig()
-    if cfg.Voice.OutputDevice != "default" && cfg.Voice.OutputDevice != "" {
-        utils.Debug(fmt.Sprintf("Using configured output device: %s", cfg.Voice.OutputDevice))
-        if deviceInfo, err := findAudioDevice(ctx, cfg.Voice.OutputDevice, malgo.Playback); err == nil {
+    if (cfg.Voice.OutputDevice != "default" && cfg.Voice.OutputDevice != "") || cfg.Voice.OutputDeviceName != "" {
+        utils.Debug(fmt.Sprintf("Using configured output device: %s (%s)", cfg.Voice.OutputDeviceName, cfg.Voice.OutputDevice))
+        if deviceInfo, err := findAudioDevice(ctx, cfg.Voice.OutputDevice, cfg.Voice.OutputDeviceName, malgo.Playback); err == nil {
             deviceConfig.Playback.DeviceID = deviceInfo.ID.Pointer()
             utils.Debug(fmt.Sprintf("Found and configured output device: %s", deviceInfo.Name()))
         } else {
@@ -771,150 +837,180 @@ func (vr *VoiceRunner) run() {
 
     const maxRetries = 3
     const retryDelay = 3 * time.Second
+    // Reopen the mic if it delivers nothing for this long (USB replug / card renumbering leaves
+    // miniaudio silently reading from a device that no longer exists)
+    const captureStallTimeout = 5 * time.Second
 
+    // The audio context lives for the whole run: playback (PlayWAVFile, OpenAI replies) shares it,
+    // so only the capture device is torn down and reopened when the mic goes away.
     var ctx *malgo.AllocatedContext
-    var device *malgo.Device
-
-    for attempt := 1; attempt <= maxRetries; attempt++ {
-        if attempt > 1 {
-            utils.Log(fmt.Sprintf("Retrying audio capture (attempt %d/%d) in %v...", attempt, maxRetries, retryDelay))
-            time.Sleep(retryDelay)
-        }
-
-        // Wait for audio devices to be ready at startup
-        if attempt == 1 {
-            time.Sleep(2 * time.Second)
-        }
-
+    time.Sleep(2 * time.Second) // let audio devices settle at startup
+    for attempt := 1; ; attempt++ {
         var err error
         ctx, err = malgo.InitContext(nil, malgo.ContextConfig{}, func(message string) {
             utils.Debug(fmt.Sprintf("[malgo] %s", message))
         })
-        if err != nil {
-            utils.Warn(fmt.Sprintf("Failed to initialize audio context (attempt %d): %v", attempt, err))
-            if attempt == maxRetries {
-                utils.Warn("Voice recognition disabled - no audio device available")
-                if vr.callbacks.OnError != nil {
-                    vr.callbacks.OnError(fmt.Sprintf("Audio initialization failed: %v", err), 0.0)
-                }
-                return
+        if err == nil {
+            break
+        }
+        utils.Warn(fmt.Sprintf("Failed to initialize audio context (attempt %d): %v", attempt, err))
+        if attempt == maxRetries {
+            utils.Warn("Voice recognition disabled - no audio device available")
+            if vr.callbacks.OnError != nil {
+                vr.callbacks.OnError(fmt.Sprintf("Audio initialization failed: %v", err), 0.0)
             }
-            continue
+            return
+        }
+        time.Sleep(retryDelay)
+    }
+
+    // Store context globally so PlayWAVFile can reuse it
+    sharedAudioCtxMutex.Lock()
+    sharedAudioCtx = ctx
+    sharedAudioCtxMutex.Unlock()
+    defer func() {
+        sharedAudioCtxMutex.Lock()
+        sharedAudioCtx = nil
+        sharedAudioCtxMutex.Unlock()
+        _ = ctx.Uninit()
+        ctx.Free()
+    }()
+
+    var lastFrameAt atomic.Int64
+    captureStopped := make(chan struct{}, 1)
+
+    onRecvFrames := func(_ []byte, pInputSample []byte, frameCount uint32) {
+        if len(pInputSample) == 0 {
+            return
+        }
+        lastFrameAt.Store(time.Now().UnixNano())
+
+        // During an OpenAI session, forward audio there instead of the WAV file.
+        if session := vr.getActiveSession(); session != nil && session.IsActive() {
+            session.SendAudio(pInputSample)
+            return
         }
 
-        // Store context globally so PlayWAVFile can reuse it
-        sharedAudioCtxMutex.Lock()
-        sharedAudioCtx = ctx
-        sharedAudioCtxMutex.Unlock()
+        fileMutex.RLock()
+        defer fileMutex.RUnlock()
 
+        if f == nil {
+            return
+        }
+
+        if _, writeErr := f.Write(pInputSample); writeErr != nil {
+            if !errors.Is(writeErr, os.ErrClosed) {
+                utils.Warn(fmt.Sprintf("write error: %v", writeErr))
+            }
+            return
+        }
+        totalBytes += uint64(len(pInputSample))
+    }
+
+    openCapture := func() (*malgo.Device, string, error) {
         deviceConfig := malgo.DefaultDeviceConfig(malgo.Capture)
         deviceConfig.Capture.Format = malgo.FormatS16
         deviceConfig.Capture.Channels = channels
         deviceConfig.SampleRate = sampleRate
         deviceConfig.Alsa.NoMMap = 1
 
-        // Set specific input device if configured
-        if vr.config.InputDevice != "default" && vr.config.InputDevice != "" {
-            utils.Debug(fmt.Sprintf("Using configured input device: %s", vr.config.InputDevice))
-            if deviceInfo, findErr := findAudioDevice(ctx, vr.config.InputDevice, malgo.Capture); findErr == nil {
+        deviceName := "default"
+        if (vr.config.InputDevice != "default" && vr.config.InputDevice != "") || vr.config.InputDeviceName != "" {
+            deviceInfo, findErr := findAudioDevice(ctx, vr.config.InputDevice, vr.config.InputDeviceName, malgo.Capture)
+            switch {
+            case findErr == nil:
                 deviceConfig.Capture.DeviceID = deviceInfo.ID.Pointer()
-                utils.Debug(fmt.Sprintf("Found and configured input device: %s", deviceInfo.Name()))
-            } else {
-                utils.Warn(fmt.Sprintf("Failed to find input device '%s': %v", vr.config.InputDevice, findErr))
+                deviceName = deviceInfo.Name()
+            case vr.config.InputDeviceName != "":
+                // The chosen mic is not plugged in: wait for it rather than listening on another device
+                return nil, "", findErr
+            default:
+                utils.Warn(fmt.Sprintf("Failed to find input device '%s', using default: %v", vr.config.InputDevice, findErr))
             }
         }
 
-        onRecvFrames := func(_ []byte, pInputSample []byte, frameCount uint32) {
-            if len(pInputSample) == 0 {
-                return
-            }
-
-            // During an OpenAI session, forward audio there instead of the WAV file.
-            if session := vr.getActiveSession(); session != nil && session.IsActive() {
-                session.SendAudio(pInputSample)
-                return
-            }
-
-            fileMutex.RLock()
-            defer fileMutex.RUnlock()
-
-            if f == nil {
-                return
-            }
-
-            if _, writeErr := f.Write(pInputSample); writeErr != nil {
-                if !errors.Is(writeErr, os.ErrClosed) {
-                    utils.Warn(fmt.Sprintf("write error: %v", writeErr))
-                }
-                return
-            }
-            totalBytes += uint64(len(pInputSample))
-        }
-
-        deviceCallbacks := malgo.DeviceCallbacks{
+        dev, err := malgo.InitDevice(ctx.Context, deviceConfig, malgo.DeviceCallbacks{
             Data: onRecvFrames,
-        }
-
-        device, err = malgo.InitDevice(ctx.Context, deviceConfig, deviceCallbacks)
+            Stop: func() {
+                select {
+                case captureStopped <- struct{}{}:
+                default:
+                }
+            },
+        })
         if err != nil {
-            utils.Warn(fmt.Sprintf("Failed to initialize audio device (attempt %d): %v", attempt, err))
-            sharedAudioCtxMutex.Lock()
-            sharedAudioCtx = nil
-            sharedAudioCtxMutex.Unlock()
-            _ = ctx.Uninit()
-            ctx.Free()
-            if attempt == maxRetries {
-                utils.Warn("Voice recognition disabled - no audio device available")
-                if vr.callbacks.OnError != nil {
-                    vr.callbacks.OnError(fmt.Sprintf("Audio device initialization failed: %v", err), 0.0)
-                }
-                return
-            }
-            continue
+            return nil, "", err
         }
-
-        // Play startup sound before capture starts
-        if err := PlayWAVFile(buildAssetPath("processing-soundreality.wav")); err != nil {
-            utils.Warn(fmt.Sprintf("Failed to play startup sound: %v", err))
+        if err := dev.Start(); err != nil {
+            dev.Uninit()
+            return nil, "", err
         }
-
-        if err := device.Start(); err != nil {
-            utils.Warn(fmt.Sprintf("Failed to start audio device (attempt %d): %v", attempt, err))
-            device.Uninit()
-            sharedAudioCtxMutex.Lock()
-            sharedAudioCtx = nil
-            sharedAudioCtxMutex.Unlock()
-            _ = ctx.Uninit()
-            ctx.Free()
-            if attempt == maxRetries {
-                utils.Warn("Voice recognition disabled - audio device start failed")
-                if vr.callbacks.OnError != nil {
-                    vr.callbacks.OnError(fmt.Sprintf("Audio device start failed: %v", err), 0.0)
-                }
-                return
-            }
-            continue
-        }
-
-        // Success
-        break
+        lastFrameAt.Store(time.Now().UnixNano())
+        return dev, deviceName, nil
     }
 
-    defer func() {
-        sharedAudioCtxMutex.Lock()
-        sharedAudioCtx = nil
-        sharedAudioCtxMutex.Unlock()
+    var device *malgo.Device
+    closeCapture := func() {
+        if device == nil {
+            return
+        }
+        _ = device.Stop()
         device.Uninit()
-        _ = ctx.Uninit()
-        ctx.Free()
-    }()
+        device = nil
+        select { // drop the Stop notification our own Stop() just produced
+        case <-captureStopped:
+        default:
+        }
+    }
 
-    utils.Log(fmt.Sprintf("Capturing @ %d Hz, %d ch, %d-bit - Voice recognition active.", sampleRate, channels, bitsPerSample))
+    // Play startup sound before capture starts
+    if err := PlayWAVFile(buildAssetPath("processing-soundreality.wav")); err != nil {
+        utils.Warn(fmt.Sprintf("Failed to play startup sound: %v", err))
+    }
 
-    // Wait for stop signal
-    <-vr.stopChan
+    watchdog := time.NewTicker(time.Second)
+    defer watchdog.Stop()
+    openFailing := false
 
-    _ = device.Stop()
+captureLoop:
+    for {
+        if device == nil {
+            dev, name, err := openCapture()
+            if err != nil {
+                if !openFailing {
+                    utils.Warn(fmt.Sprintf("Audio capture unavailable, retrying every %v: %v", retryDelay, err))
+                    if vr.callbacks.OnError != nil {
+                        vr.callbacks.OnError(fmt.Sprintf("Audio capture unavailable: %v", err), 0.0)
+                    }
+                    openFailing = true
+                }
+                select {
+                case <-vr.stopChan:
+                    break captureLoop
+                case <-time.After(retryDelay):
+                }
+                continue
+            }
+            device, openFailing = dev, false
+            utils.Log(fmt.Sprintf("Capturing @ %d Hz, %d ch, %d-bit from %s - Voice recognition active.", sampleRate, channels, bitsPerSample, name))
+        }
+
+        select {
+        case <-vr.stopChan:
+            break captureLoop
+        case <-captureStopped:
+            utils.Warn("Audio capture stopped unexpectedly (mic disconnected?), reopening")
+            closeCapture()
+        case <-watchdog.C:
+            if stalled := time.Since(time.Unix(0, lastFrameAt.Load())); stalled > captureStallTimeout {
+                utils.Warn(fmt.Sprintf("No audio from mic for %v, reopening capture device", stalled.Round(time.Second)))
+                closeCapture()
+            }
+        }
+    }
+
+    closeCapture()
+
 
     if totalBytes > 0 {
         if err := writeWavHeader(f, uint32(totalBytes)); err != nil {

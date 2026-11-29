@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/azukaar/sumika/server/config"
+	"github.com/azukaar/sumika/server/services"
 	"github.com/azukaar/sumika/server/types"
 )
 
@@ -31,6 +32,10 @@ func API_GetVoiceConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	config := voiceService.GetConfig()
+	// Report the id each saved device has right now, so the settings UI selects the right entry
+	// even after card numbers changed
+	config.InputDevice = services.CurrentDeviceID(config.InputDeviceName, config.InputDevice, true)
+	config.OutputDevice = services.CurrentDeviceID(config.OutputDeviceName, config.OutputDevice, false)
 	WriteJSON(w, config)
 }
 
@@ -52,6 +57,10 @@ func API_UpdateVoiceConfig(w http.ResponseWriter, r *http.Request) {
 		WriteValidationError(w, validationErrors)
 		return
 	}
+
+	// Remember which device each id points to right now; devices are matched by name from then on
+	newConfig.InputDeviceName = services.DeviceNameForID(newConfig.InputDevice, newConfig.InputDeviceName, true)
+	newConfig.OutputDeviceName = services.DeviceNameForID(newConfig.OutputDevice, newConfig.OutputDeviceName, false)
 
 	// Update voice service configuration
 	if err := voiceService.UpdateConfig(newConfig); err != nil {

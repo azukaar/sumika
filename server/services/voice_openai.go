@@ -61,7 +61,7 @@ type IntentPreset struct {
 
 const (
 	openAIRealtimeURL   = "wss://api.openai.com/v1/realtime"
-	defaultRealtimeModel = "gpt-4o-realtime-preview"
+	defaultRealtimeModel = "gpt-realtime" // GA model; override with OPENAI_REALTIME_MODEL
 	defaultVoice         = "alloy"
 	sessionTimeout       = 2 * time.Minute
 	audioInBufSize       = 100
@@ -133,7 +133,7 @@ func (s *OpenAISession) Connect() error {
 
 	header := http.Header{}
 	header.Set("Authorization", "Bearer "+s.apiKey)
-	header.Set("OpenAI-Beta", "realtime=v1")
+	// No "OpenAI-Beta: realtime=v1" header: the beta API shape has been shut down, this speaks the GA protocol.
 
 	dialer := websocket.Dialer{
 		HandshakeTimeout: 10 * time.Second,
@@ -248,7 +248,7 @@ func (s *OpenAISession) handleEvent(raw []byte) {
 	case "session.updated":
 		utils.Debug("OpenAI Realtime: session configured")
 
-	case "response.audio.delta":
+	case "response.output_audio.delta":
 		s.mu.Lock()
 		if !s.speaking {
 			s.speaking = true
@@ -262,7 +262,7 @@ func (s *OpenAISession) handleEvent(raw []byte) {
 		s.mu.Unlock()
 		s.handleAudioDelta(ev)
 
-	case "response.audio.done":
+	case "response.output_audio.done":
 		// AI finished sending audio, but the playback pipeline still has
 		// buffered data. Estimate remaining playback time and wait.
 		go func() {
@@ -306,7 +306,7 @@ func (s *OpenAISession) handleEvent(raw []byte) {
 	case "input_audio_buffer.speech_stopped":
 		utils.Debug("OpenAI Realtime: speech stopped")
 
-	case "response.audio_transcript.done":
+	case "response.output_audio_transcript.done":
 		if transcript, ok := ev["transcript"].(string); ok && transcript != "" {
 			utils.Debug(fmt.Sprintf("OpenAI Realtime: assistant said: \"%s\"", transcript))
 		}
@@ -514,24 +514,32 @@ func (s *OpenAISession) controlDevice(argsJSON string) string {
 func (s *OpenAISession) buildSessionUpdate() map[string]interface{} {
 	return map[string]interface{}{
 		"type": "session.update",
+		// GA session shape: audio settings nested under audio.input / audio.output.
+		// output_modalities can't be ["text","audio"] any more; "audio" still produces transcripts.
 		"session": map[string]interface{}{
-			"modalities":   []string{"text", "audio"},
-			"instructions": buildSystemPrompt(s.devices),
-			"voice":        s.voice,
-			"input_audio_format":  "pcm16",
-			"output_audio_format": "pcm16",
-			"input_audio_transcription": map[string]interface{}{
-				"model": "gpt-4o-mini-transcribe",
-			},
-			"turn_detection": map[string]interface{}{
-				"type":               "server_vad",
-				"threshold":          0.5,
-				"prefix_padding_ms":  300,
-				"silence_duration_ms": 500,
+			"type":              "realtime",
+			"output_modalities": []string{"audio"},
+			"instructions":      buildSystemPrompt(s.devices),
+			"audio": map[string]interface{}{
+				"input": map[string]interface{}{
+					"format": map[string]interface{}{"type": "audio/pcm", "rate": 24000},
+					"transcription": map[string]interface{}{
+						"model": "gpt-4o-mini-transcribe",
+					},
+					"turn_detection": map[string]interface{}{
+						"type":                "server_vad",
+						"threshold":           0.5,
+						"prefix_padding_ms":   300,
+						"silence_duration_ms": 500,
+					},
+				},
+				"output": map[string]interface{}{
+					"format": map[string]interface{}{"type": "audio/pcm", "rate": 24000},
+					"voice":  s.voice,
+				},
 			},
 			"tools":       buildTools(s.devices),
 			"tool_choice": "auto",
-			"temperature": 0.6,
 		},
 	}
 }
@@ -911,8 +919,8 @@ func startOpenAIPlayback(audioOut <-chan []byte, done <-chan struct{}, ec *EchoC
 
 	// Use configured output device.
 	cfg := config.GetConfig()
-	if cfg.Voice.OutputDevice != "default" && cfg.Voice.OutputDevice != "" {
-		if info, err := findAudioDevice(ctx, cfg.Voice.OutputDevice, malgo.Playback); err == nil {
+	if (cfg.Voice.OutputDevice != "default" && cfg.Voice.OutputDevice != "") || cfg.Voice.OutputDeviceName != "" {
+		if info, err := findAudioDevice(ctx, cfg.Voice.OutputDevice, cfg.Voice.OutputDeviceName, malgo.Playback); err == nil {
 			devCfg.Playback.DeviceID = info.ID.Pointer()
 		}
 	}

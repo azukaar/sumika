@@ -62,6 +62,8 @@ func (vs *VoiceService) createVoiceRunner() {
 		WakeThreshold: vs.config.WakeThreshold,
 		InputDevice:   vs.config.InputDevice,
 		OutputDevice:  vs.config.OutputDevice,
+		InputDeviceName:  vs.config.InputDeviceName,
+		OutputDeviceName: vs.config.OutputDeviceName,
 	}
 	
 	callbacks := types.VoiceCallbacks{

@@ -14,6 +14,8 @@ type VoiceConfig struct {
     WakeThreshold float64
     InputDevice   string
     OutputDevice  string
+    InputDeviceName  string
+    OutputDeviceName string
 }
 
 // VoiceCallbacks represents callbacks for voice events

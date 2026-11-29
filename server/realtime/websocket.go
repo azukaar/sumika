@@ -53,7 +53,7 @@ var globalHub *Hub
 func Initialize() {
 	globalHub = &Hub{
 		clients:    make(map[*Client]bool),
-		broadcast:  make(chan []byte),
+		broadcast:  make(chan []byte, 1024),
 		register:   make(chan *Client),
 		unregister: make(chan *Client),
 	}
@@ -85,16 +85,19 @@ func (h *Hub) run() {
 			h.mutex.Unlock()
 
 		case message := <-h.broadcast:
-			h.mutex.RLock()
+			// Full lock: slow clients are removed from the map below
+			h.mutex.Lock()
 			for client := range h.clients {
 				select {
 				case client.send <- message:
 				default:
+					// Client's send buffer is full; drop the client, it will reconnect
 					delete(h.clients, client)
 					close(client.send)
+					utils.Warn(fmt.Sprintf("WebSocket client %s too slow, disconnecting", client.id))
 				}
 			}
-			h.mutex.RUnlock()
+			h.mutex.Unlock()
 		}
 	}
 }

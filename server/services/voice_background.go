@@ -673,6 +673,8 @@ func (vr *VoiceRunner) run() {
                     if useOpenAI {
                         go vr.startOpenAISession(openAIKey, restartPythonReader, resetFile)
                     }
+                case "wake_blocked":
+                    utils.Log(fmt.Sprintf("Wake word blocked: %s (score: %.3f) %s clip=%s", event.Label, event.Score, event.Message, event.Clip))
                 case "listening_start":
                     if event.Message != "" {
                         utils.Debug(event.Message)

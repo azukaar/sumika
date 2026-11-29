@@ -2,18 +2,30 @@ package http
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
+
+	"github.com/azukaar/sumika/server/utils"
 )
 
-// WriteJSON writes a JSON response with the given data
+// WriteJSON writes a JSON response with the given data.
+// The body is marshaled before anything is written, so a marshal failure can
+// still produce a proper 500. Errors writing to the client (e.g. it hung up)
+// are only logged, since headers are already sent at that point.
 func WriteJSON(w http.ResponseWriter, data interface{}) {
-	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(data); err != nil {
-		// Fallback to internal server error if encoding fails
+	body, err := json.Marshal(data)
+	if err != nil {
+		utils.Error(fmt.Sprintf("Failed to encode JSON response (%T)", data), err)
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(map[string]string{
-			"error": "Failed to encode response",
-		})
+		w.Write([]byte(`{"error":"Failed to encode response"}`))
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	body = append(body, '\n')
+	if _, err := w.Write(body); err != nil {
+		utils.Debug(fmt.Sprintf("Failed to write JSON response: %v", err))
 	}
 }
 

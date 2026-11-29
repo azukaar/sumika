@@ -294,24 +294,28 @@ class TriggerRecorder:
         n = int(self.PRE_ROLL_SECONDS * 1000 / FRAME_MS)
         self.frames = deque(maxlen=n)
         self.scores = deque(maxlen=n)
+        self.vad_scores = deque(maxlen=n)
         if out_dir:
             os.makedirs(out_dir, exist_ok=True)
 
-    def add(self, samples, score):
-        """score is None for frames the wake model did not score (e.g. while listening)."""
+    def add(self, samples, score, vad_score=None):
+        """score/vad_score are None for frames that were not scored (e.g. while listening)."""
         self.frames.append(samples)
         self.scores.append(None if score is None else round(float(score), 4))
+        self.vad_scores.append(None if vad_score is None else round(float(vad_score), 3))
 
     def clear(self):
         self.frames.clear()
         self.scores.clear()
+        self.vad_scores.clear()
 
-    def save(self, label, score, threshold):
+    def save(self, label, score, threshold, kind="trigger", extra=None):
+        """kind is "trigger" for real activations or "blocked-<reason>" for ones the gate rejected."""
         if not self.out_dir or not self.frames:
             return None
         try:
             ts = time.time()
-            base = time.strftime("%Y%m%d-%H%M%S", time.localtime(ts)) + f"-{int(ts * 1000) % 1000:03d}_{score:.2f}"
+            base = time.strftime("%Y%m%d-%H%M%S", time.localtime(ts)) + f"-{int(ts * 1000) % 1000:03d}_{score:.2f}_{kind}"
             wav_path = os.path.join(self.out_dir, base + ".wav")
             with wave.open(wav_path, "wb") as w:
                 w.setnchannels(1)
@@ -321,11 +325,14 @@ class TriggerRecorder:
             with open(os.path.join(self.out_dir, base + ".json"), "w") as f:
                 json.dump({
                     "timestamp": ts,
+                    "kind": kind,
                     "label": label,
                     "score": round(float(score), 4),
                     "threshold": threshold,
+                    **(extra or {}),
                     "frame_ms": FRAME_MS,
                     "frame_scores": list(self.scores),  # one per frame of the wav, oldest first
+                    "frame_vad": list(self.vad_scores),  # VAD window score used by the gate, per frame
                 }, f)
             self._prune()
             return wav_path
@@ -341,6 +348,79 @@ class TriggerRecorder:
                     os.remove(os.path.join(self.out_dir, old[:-4] + ext))
                 except FileNotFoundError:
                     pass
+
+
+class WakeGate:
+    """Decides when a raw wake word score counts as a real trigger.
+
+    A trigger needs `patience` consecutive frames >= threshold AND speech detected by Silero VAD
+    shortly before (same window openWakeWord uses for its own vad_threshold). Done here instead of
+    via Model(vad_threshold=..)/predict(patience=..) so raw scores stay visible for blocked triggers,
+    and because openWakeWord's patience stores zeroed scores in its history and can never fire."""
+
+    def __init__(self, threshold, patience, vad_threshold):
+        self.threshold = threshold
+        self.patience = max(1, int(patience))
+        self.vad_threshold = vad_threshold
+        self.vad = None
+        if vad_threshold > 0:
+            from openwakeword.vad import VAD
+            self.vad = VAD()
+        self.reset()
+
+    def reset(self):
+        self.streak = 0
+        self.streak_peak = 0.0
+        self.streak_label = None
+        self.streak_vad_max = 0.0
+        if self.vad is not None:
+            self.vad.reset_states()
+            self.vad.prediction_buffer.clear()
+
+    def feed_vad(self, samples):
+        """Run VAD on this frame; returns speech score for the window 0.32-0.56 s ago (None if disabled)."""
+        if self.vad is None:
+            return None
+        self.vad(samples)
+        window = list(self.vad.prediction_buffer)[-7:-4]
+        return float(np.max(window)) if window else 0.0
+
+    def step(self, label, score, vad_score):
+        """Returns ("trigger", info), ("blocked", info) or (None, None)."""
+        vad_ok = vad_score is None or vad_score >= self.vad_threshold
+        if score >= self.threshold:
+            self.streak += 1
+            if score >= self.streak_peak:
+                self.streak_peak, self.streak_label = float(score), label
+            if vad_score is not None:
+                self.streak_vad_max = max(self.streak_vad_max, vad_score)
+            if self.streak >= self.patience and vad_ok:
+                info = self._info()
+                self._clear_streak()
+                return "trigger", info
+            return None, None
+        if self.streak == 0:
+            return None, None
+        # Streak above threshold ended without triggering
+        info = self._info()
+        reasons = []
+        if self.streak < self.patience:
+            reasons.append("patience")
+        if self.vad is not None and (self.streak >= self.patience or self.streak_vad_max < self.vad_threshold):
+            reasons.append("vad")
+        info["reason"] = "+".join(reasons) or "unknown"
+        self._clear_streak()
+        return "blocked", info
+
+    def _info(self):
+        return {"label": self.streak_label, "score": self.streak_peak, "frames_above": self.streak,
+                "vad_max": None if self.vad is None else round(self.streak_vad_max, 3)}
+
+    def _clear_streak(self):
+        self.streak = 0
+        self.streak_peak = 0.0
+        self.streak_label = None
+        self.streak_vad_max = 0.0
 
 
 def tail_wav_bytes(reader):
@@ -377,7 +457,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--file', required=True, help='Path to audio.wav written by Go')
     ap.add_argument('--threshold', type=float, default=0.6, help='Activation threshold')
-    ap.add_argument('--vad', type=float, default=-1.0, help='Set >=0.0 to enable VAD gate (0..1)')
+    ap.add_argument('--vad', type=float, default=0.5, help='Silero VAD speech score required to accept a wake word (0..1, <=0 disables)')
+    # sumika-model peaks for a single 80ms frame on real wake words too, so patience > 1 blocks them; keep at 1 unless the model changes
+    ap.add_argument('--patience', type=int, default=1, help='Consecutive 80ms frames above threshold required to trigger')
     ap.add_argument('--model', action='append', default=["sumika-model.onnx"], help='Optional paths or names of wakeword models to load')
     ap.add_argument('--whisper-model', default="base", help='Whisper model to use (tiny, base, small, medium, large-v1, large-v2, large-v3, turbo)')
     ap.add_argument('--whisper-device', default="cpu", help='Device for Whisper (cpu/cuda)')
@@ -435,7 +517,14 @@ def main():
     # Create file reader and start stdin monitor
     reader = RestartableFileReader(args.file)
     trigger_recorder = TriggerRecorder(args.trigger_dir)
-    reader.on_restart = trigger_recorder.clear
+    wake_gate = WakeGate(args.threshold, args.patience, args.vad)
+    print(f"[wake_listener] Wake gate: threshold={args.threshold} patience={wake_gate.patience} "
+          f"vad={'off' if wake_gate.vad is None else args.vad}", file=sys.stderr, flush=True)
+
+    def on_reader_restart():
+        trigger_recorder.clear()
+        wake_gate.reset()
+    reader.on_restart = on_reader_restart
     if args.trigger_dir:
         print(f"[wake_listener] Saving wake trigger clips to {args.trigger_dir}", file=sys.stderr, flush=True)
     print("[main] Starting stdin monitor thread", file=sys.stderr)
@@ -451,7 +540,8 @@ def main():
             print(json.dumps(transcription_result), flush=True)
             # Reset wake word model's internal buffers so it can detect immediately
             wake_model.reset()
-        
+            wake_gate.reset()
+
         if speech_processor.state != ListenerState.WAKE_WORD_DETECTION:
             trigger_recorder.add(samples, None)
 
@@ -459,6 +549,7 @@ def main():
         if speech_processor.state == ListenerState.WAKE_WORD_DETECTION and not speech_processor.is_in_cooldown():
             # NOTE: openWakeWord accepts 16 kHz 16-bit PCM frames; multiples of 80 ms recommended.
             preds = wake_model.predict(samples)
+            vad_score = wake_gate.feed_vad(samples)
             # preds is typically a dict {label: score} or a list of such dicts per frame
             # Normalize to a dict for this simple demo
             if isinstance(preds, dict):
@@ -468,35 +559,56 @@ def main():
                 try:
                     frame_scores = preds[-1]
                 except Exception:
-                    trigger_recorder.add(samples, None)
+                    trigger_recorder.add(samples, None, vad_score)
                     continue
+            if not frame_scores:
+                trigger_recorder.add(samples, None, vad_score)
+                continue
 
-            trigger_recorder.add(samples, max(frame_scores.values(), default=0.0))
+            label, score = max(frame_scores.items(), key=lambda kv: kv[1])
+            trigger_recorder.add(samples, score, vad_score)
 
-            # Send any activations above threshold as JSON
-            triggered = [(k, v) for k, v in frame_scores.items() if v >= args.threshold]
-            if triggered:
-                for label, score in triggered:
-                    # Wake word detected, start listening for speech
-                    listening_event = speech_processor.start_listening()
-                    print(json.dumps(listening_event), flush=True)
+            decision, info = wake_gate.step(str(label), float(score), vad_score)
+            gate_extra = {"patience": wake_gate.patience,
+                          "vad_threshold": args.vad if wake_gate.vad is not None else None}
+            if decision == "trigger":
+                # Wake word detected, start listening for speech
+                listening_event = speech_processor.start_listening()
+                print(json.dumps(listening_event), flush=True)
 
-                    wake_event = {
-                        "type": "wakeword",
-                        "label": str(label),
-                        "score": round(float(score), 3),
-                        "timestamp": time.time()
-                    }
-                    clip_path = trigger_recorder.save(str(label), float(score), args.threshold)
-                    if clip_path:
-                        wake_event["clip"] = clip_path
-                    print(json.dumps(wake_event), flush=True)
-                    break  # Only process first wake word detection
+                wake_event = {
+                    "type": "wakeword",
+                    "label": info["label"],
+                    "score": round(info["score"], 3),
+                    "frames_above": info["frames_above"],
+                    "vad_max": info["vad_max"],
+                    "timestamp": time.time()
+                }
+                clip_path = trigger_recorder.save(info["label"], info["score"], args.threshold,
+                                                  kind="trigger", extra={**info, **gate_extra})
+                if clip_path:
+                    wake_event["clip"] = clip_path
+                print(json.dumps(wake_event), flush=True)
+                wake_gate.reset()
+            elif decision == "blocked":
+                # Above threshold but rejected by patience/VAD: keep the clip to check the gate isn't eating real wake words
+                blocked_event = {
+                    "type": "wake_blocked",
+                    "label": info["label"],
+                    "score": round(info["score"], 3),
+                    "message": f"reason={info['reason']} frames_above={info['frames_above']} vad_max={info['vad_max']}",
+                    "timestamp": time.time()
+                }
+                clip_path = trigger_recorder.save(info["label"], info["score"], args.threshold,
+                                                  kind=f"blocked-{info['reason']}", extra={**info, **gate_extra})
+                if clip_path:
+                    blocked_event["clip"] = clip_path
+                print(json.dumps(blocked_event), flush=True)
         elif speech_processor.state == ListenerState.WAKE_WORD_DETECTION and speech_processor.is_in_cooldown():
             # During cooldown, still feed frames to wake word model to clear its internal state
-            # but ignore the results to prevent false triggers
+            # but ignore the results to prevent false triggers. Keep VAD history warm too.
             _ = wake_model.predict(samples)
-            trigger_recorder.add(samples, None)
+            trigger_recorder.add(samples, None, wake_gate.feed_vad(samples))
 
 
 if __name__ == "__main__":

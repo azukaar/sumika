@@ -54,6 +54,12 @@ type VoiceConfig struct {
 	OutputDeviceName       string  `json:"output_device_name,omitempty"`
 	WakeThreshold          float64 `json:"wake_threshold"`
 	EchoCancellation bool `json:"echo_cancellation"`
+	// Room (zone) the local microphone is in. Requests that don't name a room apply there.
+	// Satellite mics will carry their own room hint.
+	Room string `json:"room,omitempty"`
+	// Languages the household speaks to Sumika in (e.g. "English", "French"). Speech in any other
+	// language is treated as background audio (TV, films) and ignored. Empty means any language.
+	Languages []string `json:"languages,omitempty"`
 }
 
 // WeatherConfig holds weather configuration
@@ -230,6 +236,9 @@ func loadFromEnvironment(config *Config) {
 	}
 	if ec := os.Getenv("SUMIKA_ECHO_CANCELLATION"); ec != "" {
 		config.Voice.EchoCancellation = ec == "true"
+	}
+	if room := os.Getenv("SUMIKA_VOICE_ROOM"); room != "" {
+		config.Voice.Room = room
 	}
 
 	// Weather configuration

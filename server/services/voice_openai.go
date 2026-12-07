@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	malgo "github.com/gen2brain/malgo"
 	"github.com/gorilla/websocket"
@@ -64,9 +66,18 @@ const (
 	defaultRealtimeModel = "gpt-realtime" // GA model; override with OPENAI_REALTIME_MODEL
 	defaultVoice         = "alloy"
 	sessionTimeout       = 2 * time.Minute
+	// Close the session when nobody starts speaking this long after it opened or after the AI's
+	// last reply finished playing (false triggers, answered questions).
+	idleTimeout = 8 * time.Second
 	audioInBufSize       = 100
 	audioOutBufSize      = 300
 )
+
+// SessionContext describes where a conversation comes from and who may be talking.
+type SessionContext struct {
+	Room      string   // room (zone) of the mic that heard the wake word; default target for requests
+	Languages []string // languages the household speaks; anything else is ignored. Empty = any
+}
 
 // OpenAISession manages a single voice conversation over the OpenAI
 // Realtime WebSocket API.
@@ -78,6 +89,7 @@ type OpenAISession struct {
 	model   string
 	voice   string
 	devices []IntentDevice
+	ctx     SessionContext
 
 	audioIn  chan []byte // 16 kHz PCM from mic
 	audioOut chan []byte // 24 kHz PCM to speaker
@@ -96,13 +108,14 @@ type OpenAISession struct {
 	audioRecvStart  time.Time // when first audio delta of current response arrived
 	audioRecvBytes  int64     // total decoded PCM bytes received for current response
 	lastAITranscript string  // last thing the AI said — used for echo detection
+	idleGen          int     // bumped on user speech; a pending idle timeout only fires if unchanged
 	mu              sync.Mutex
 	closeOnce       sync.Once
 	done            chan struct{}
 }
 
 // NewOpenAISession creates a session. Call Connect() to start it.
-func NewOpenAISession(apiKey string, devices []IntentDevice, echoCancellation bool) *OpenAISession {
+func NewOpenAISession(apiKey string, devices []IntentDevice, sctx SessionContext, echoCancellation bool) *OpenAISession {
 	model := os.Getenv("OPENAI_REALTIME_MODEL")
 	if model == "" {
 		model = defaultRealtimeModel
@@ -116,6 +129,7 @@ func NewOpenAISession(apiKey string, devices []IntentDevice, echoCancellation bo
 		model:    model,
 		voice:    voice,
 		devices:  devices,
+		ctx:      sctx,
 		audioIn:  make(chan []byte, audioInBufSize),
 		audioOut: make(chan []byte, audioOutBufSize),
 		done:     make(chan struct{}),
@@ -247,6 +261,7 @@ func (s *OpenAISession) handleEvent(raw []byte) {
 
 	case "session.updated":
 		utils.Debug("OpenAI Realtime: session configured")
+		s.armIdleTimeout()
 
 	case "response.output_audio.delta":
 		s.mu.Lock()
@@ -298,10 +313,23 @@ func (s *OpenAISession) handleEvent(raw []byte) {
 			if s.OnTranscript != nil {
 				s.OnTranscript(transcript)
 			}
+			if foreignSpeech(transcript, s.ctx.Languages) {
+				// The model doesn't reliably ignore short phrases in other languages (it answers
+				// "네?" to a Korean "Sumida!"), so drop them here: cancel any reply and end silently.
+				utils.Log("OpenAI Realtime: speech in a language that isn't selected, ending session")
+				s.mu.Lock()
+				s.ending = true
+				s.mu.Unlock()
+				_ = s.sendEvent(map[string]interface{}{"type": "response.cancel"})
+				s.Close()
+			}
 		}
 
 	case "input_audio_buffer.speech_started":
 		utils.Debug("OpenAI Realtime: speech started")
+		s.mu.Lock()
+		s.idleGen++ // the user is talking: cancel any pending idle timeout
+		s.mu.Unlock()
 
 	case "input_audio_buffer.speech_stopped":
 		utils.Debug("OpenAI Realtime: speech stopped")
@@ -404,6 +432,7 @@ func (s *OpenAISession) handleResponseDone(ev map[string]interface{}) {
 		return
 	}
 
+	called, ending := false, false
 	for _, item := range output {
 		m, ok := item.(map[string]interface{})
 		if !ok {
@@ -413,13 +442,81 @@ func (s *OpenAISession) handleResponseDone(ev map[string]interface{}) {
 			callID, _ := m["call_id"].(string)
 			name, _ := m["name"].(string)
 			args, _ := m["arguments"].(string)
-			s.executeFunctionCall(callID, name, args)
+			called = true
+			if s.executeFunctionCall(callID, name, args) {
+				ending = true
+			}
 		}
 	}
+
+	if ending {
+		// No follow-up response: whatever the AI had to say was in this response, so a new one
+		// would only add an unwanted "goodbye". Close once that speech (if any) has played.
+		go func() {
+			deadline := time.Now().Add(15 * time.Second)
+			for time.Now().Before(deadline) {
+				s.mu.Lock()
+				speaking := s.speaking
+				s.mu.Unlock()
+				if !speaking {
+					break
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			s.Close()
+		}()
+		return
+	}
+	if called {
+		// Let the AI continue after seeing the function results.
+		_ = s.sendEvent(map[string]interface{}{
+			"type": "response.create",
+		})
+		return
+	}
+	// A reply without tool calls (an answer, or "Yes?"): end the session unless the user speaks again.
+	s.armIdleTimeout()
 }
 
-func (s *OpenAISession) executeFunctionCall(callID, name, argsJSON string) {
+// armIdleTimeout closes the session if the user doesn't start speaking within idleTimeout
+// after the AI's current speech (if any) has finished playing.
+func (s *OpenAISession) armIdleTimeout() {
+	s.mu.Lock()
+	s.idleGen++
+	gen := s.idleGen
+	s.mu.Unlock()
+
+	go func() {
+		deadline := time.Now().Add(30 * time.Second)
+		for time.Now().Before(deadline) {
+			s.mu.Lock()
+			speaking := s.speaking
+			s.mu.Unlock()
+			if !speaking {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		select {
+		case <-time.After(idleTimeout):
+		case <-s.done:
+			return
+		}
+		s.mu.Lock()
+		stale := gen != s.idleGen
+		s.mu.Unlock()
+		if !stale {
+			utils.Log("OpenAI Realtime: no speech, ending session")
+			s.Close()
+		}
+	}()
+}
+
+// executeFunctionCall runs one tool call and returns its result to the AI.
+// Reports whether the call ends the conversation.
+func (s *OpenAISession) executeFunctionCall(callID, name, argsJSON string) bool {
 	var result string
+	ending := false
 
 	switch name {
 	case "control_device":
@@ -428,20 +525,15 @@ func (s *OpenAISession) executeFunctionCall(callID, name, argsJSON string) {
 	case "end_conversation":
 		utils.Log("OpenAI Realtime: AI called end_conversation")
 		result = `{"success":true}`
+		ending = true
 		s.mu.Lock()
 		s.ending = true
 		s.mu.Unlock()
-		// Close after the AI has time to produce farewell audio.
-		go func() {
-			time.Sleep(4 * time.Second)
-			s.Close()
-		}()
 
 	default:
 		result = fmt.Sprintf(`{"error":"unknown function %s"}`, name)
 	}
 
-	// Return the function result and trigger continuation.
 	_ = s.sendEvent(map[string]interface{}{
 		"type": "conversation.item.create",
 		"item": map[string]interface{}{
@@ -450,61 +542,88 @@ func (s *OpenAISession) executeFunctionCall(callID, name, argsJSON string) {
 			"output":  result,
 		},
 	})
-	_ = s.sendEvent(map[string]interface{}{
-		"type": "response.create",
-	})
+	return ending
 }
 
 func (s *OpenAISession) controlDevice(argsJSON string) string {
 	var args struct {
-		IEEEAddress string `json:"ieee_address"`
-		Property    string `json:"property"`
-		Value       string `json:"value"`
+		IEEEAddresses []string               `json:"ieee_addresses"`
+		Settings      map[string]interface{} `json:"settings"`
 	}
 	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
 		return fmt.Sprintf(`{"success":false,"error":"bad args: %s"}`, err)
 	}
-
-	// Resolve device name for logging.
-	deviceName := args.IEEEAddress
-	for _, dev := range s.devices {
-		if dev.IEEEAddress == args.IEEEAddress {
-			if dev.CustomName != "" {
-				deviceName = dev.CustomName
-			}
-			break
-		}
+	if len(args.IEEEAddresses) == 0 || len(args.Settings) == 0 {
+		return `{"success":false,"error":"ieee_addresses and settings are required"}`
 	}
 
-	// Parse value: try JSON object/array first, then numeric, then string.
-	var value interface{} = args.Value
+	var changed []string
+	for _, addr := range args.IEEEAddresses {
+		// Resolve device name for logging.
+		deviceName := addr
+		for _, dev := range s.devices {
+			if dev.IEEEAddress == addr {
+				if dev.CustomName != "" {
+					deviceName = dev.CustomName
+				}
+				break
+			}
+		}
+
+		for _, property := range orderedSettingKeys(args.Settings) {
+			raw := args.Settings[property]
+			value := raw
+			if str, ok := raw.(string); ok {
+				value = parseControlValue(str)
+			}
+
+			utils.Log(fmt.Sprintf("OpenAI Realtime: %s → %s = %v", deviceName, property, value))
+			if s.OnCommand != nil {
+				s.OnCommand(types.DeviceCommand{
+					IEEEAddress: addr,
+					CustomName:  deviceName,
+					Property:    property,
+					Value:       value,
+				})
+			}
+		}
+		changed = append(changed, deviceName)
+	}
+
+	out, _ := json.Marshal(map[string]interface{}{"success": true, "devices": changed})
+	return string(out)
+}
+
+// orderedSettingKeys returns the setting names with "state" first (so a light is on before its
+// brightness/color are applied), then the rest alphabetically.
+func orderedSettingKeys(settings map[string]interface{}) []string {
+	keys := make([]string, 0, len(settings))
+	for k := range settings {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if (keys[i] == "state") != (keys[j] == "state") {
+			return keys[i] == "state"
+		}
+		return keys[i] < keys[j]
+	})
+	return keys
+}
+
+// parseControlValue turns a string value into a JSON object/array or a number when it is one
+// (e.g. `{"hex":"#FF0000"}` or "120"); anything else (ON, OFF, preset names) stays a string.
+func parseControlValue(str string) interface{} {
 	var jsonVal interface{}
-	if err := json.Unmarshal([]byte(args.Value), &jsonVal); err == nil {
+	if err := json.Unmarshal([]byte(str), &jsonVal); err == nil {
 		switch jsonVal.(type) {
 		case map[string]interface{}, []interface{}:
-			value = jsonVal
+			return jsonVal
 		}
 	}
-	if value == args.Value { // wasn't parsed as JSON
-		if f, err := strconv.ParseFloat(args.Value, 64); err == nil {
-			value = f
-		}
+	if f, err := strconv.ParseFloat(str, 64); err == nil {
+		return f
 	}
-
-	cmd := types.DeviceCommand{
-		IEEEAddress: args.IEEEAddress,
-		CustomName:  deviceName,
-		Property:    args.Property,
-		Value:       value,
-	}
-
-	utils.Log(fmt.Sprintf("OpenAI Realtime: %s → %s = %v", deviceName, args.Property, value))
-
-	if s.OnCommand != nil {
-		s.OnCommand(cmd)
-	}
-
-	return fmt.Sprintf(`{"success":true,"device":"%s","property":"%s"}`, deviceName, args.Property)
+	return str
 }
 
 // ---------------------------------------------------------------------------
@@ -519,7 +638,7 @@ func (s *OpenAISession) buildSessionUpdate() map[string]interface{} {
 		"session": map[string]interface{}{
 			"type":              "realtime",
 			"output_modalities": []string{"audio"},
-			"instructions":      buildSystemPrompt(s.devices),
+			"instructions":      buildSystemPrompt(s.devices, s.ctx),
 			"audio": map[string]interface{}{
 				"input": map[string]interface{}{
 					"format": map[string]interface{}{"type": "audio/pcm", "rate": 24000},
@@ -549,30 +668,28 @@ func buildTools(devices []IntentDevice) []interface{} {
 		map[string]interface{}{
 			"type":        "function",
 			"name":        "control_device",
-			"description": "Control a smart home device by setting a property to a value. Use the exact ieee_address from the device list.",
+			"description": "Apply settings to one or more smart home devices in a single call. Every listed device gets every setting, so group devices that share the same settings (e.g. all lights of a room) and call it once per group. Use the exact ieee_address values from the device list.",
 			"parameters": map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
-					"ieee_address": map[string]interface{}{
-						"type":        "string",
-						"description": "The IEEE address of the device to control",
+					"ieee_addresses": map[string]interface{}{
+						"type":        "array",
+						"items":       map[string]interface{}{"type": "string"},
+						"description": "IEEE addresses of the devices to change",
 					},
-					"property": map[string]interface{}{
-						"type":        "string",
-						"description": "Property name to set (e.g. state, brightness, color_temp)",
-					},
-					"value": map[string]interface{}{
-						"type":        "string",
-						"description": "Value to set. ON/OFF/TOGGLE for binary, number for numeric, or a JSON object for composite properties like color (e.g. {\"hue\":120,\"saturation\":254} or {\"hex\":\"#FF0000\"}).",
+					"settings": map[string]interface{}{
+						"type":                 "object",
+						"additionalProperties": true,
+						"description":          "Property → value to set, e.g. {\"state\":\"ON\",\"brightness\":120,\"color_temp\":400} or {\"color\":{\"hex\":\"#FF0000\"}}. ON/OFF/TOGGLE for binary properties, numbers for numeric ones, a preset name where presets are listed.",
 					},
 				},
-				"required": []string{"ieee_address", "property", "value"},
+				"required": []string{"ieee_addresses", "settings"},
 			},
 		},
 		map[string]interface{}{
 			"type":        "function",
 			"name":        "end_conversation",
-			"description": "End the voice session. Call when the user's request is fulfilled or they say goodbye.",
+			"description": "End the voice session. Call it as soon as the request is carried out, when the user says goodbye, or right away without speaking when what you heard was not meant for you (false trigger).",
 			"parameters": map[string]interface{}{
 				"type":       "object",
 				"properties": map[string]interface{}{},
@@ -582,15 +699,43 @@ func buildTools(devices []IntentDevice) []interface{} {
 	return tools
 }
 
-func buildSystemPrompt(devices []IntentDevice) string {
+func buildSystemPrompt(devices []IntentDevice, sctx SessionContext) string {
 	var sb strings.Builder
-	sb.WriteString("You are Sumika, a smart home voice assistant. ")
-	sb.WriteString("Control devices with the control_device function. ")
-	sb.WriteString("When the user's request is done or they say goodbye, call end_conversation. ")
-	sb.WriteString("Keep spoken responses short and natural.\n\n")
+	sb.WriteString(`You are Sumika, the voice assistant of a smart home. Your job is to control the home's devices with the control_device function. You are not a general-purpose chatbot.
+
+FALSE TRIGGERS: You only start listening after a wake-word detector thinks it heard your name, and it often fires by mistake on TV, films, music or conversations that are not meant for you. If what you hear is not a request a smart-home assistant could act on (for example people talking about buying a table or visiting someone, film dialogue, song lyrics, noise, or fragments that don't make sense), it was a false trigger: say nothing at all (no greeting, apology or question) and call end_conversation immediately. If you only hear your name and nothing else, the user is calling you: answer with the single word "Yes?" (in the household's language) and wait for the request.
+
+`)
+
+	if len(sctx.Languages) > 0 {
+		langs := strings.Join(sctx.Languages, ", ")
+		sb.WriteString(fmt.Sprintf(`LANGUAGES: The people in this home only talk to you in: %s. Speech that contains any words in another language is background audio (TV, films), even if it also contains something that sounds like your name: treat it as a false trigger, say nothing and call end_conversation. This rule comes before every other rule, including answering when you hear your name. Reply in the language the user spoke to you, from that list; if you can't tell, use %s. Your name is not a hint about which language to use.
+
+`, langs, sctx.Languages[0]))
+	} else {
+		sb.WriteString("LANGUAGE: Reply in the language the user spoke to you. Your name is not a hint about which language to use.\n\n")
+	}
+
+	sb.WriteString(`BEHAVIOUR:
+- Only speak when it is really necessary: to answer a question, to say something failed, or when a request is truly impossible to interpret. A chime already tells the user you are done.
+- After carrying out a request, do not confirm it, describe it, or ask "anything else?": call end_conversation without speaking.
+- Take initiative. For a mood or scene ("make it cozy", "movie time", "I'm going to bed"), choose fitting settings yourself (which lights, brightness, color temperature or color) and apply them. Don't describe the mood or the settings, and don't ask for confirmation.
+- When a request is slightly ambiguous, pick the most sensible interpretation instead of asking.
+- Make all the device changes a request needs at once: one control_device call per group of devices that get the same settings, all in the same response.
+- You cannot read the current state of devices or sensors. If asked about it, say briefly that you can't check that yet, and never change a device when the user only asked a question.
+- Once you have answered or done what was asked, call end_conversation in that same response.
+- When you do speak, keep it to one short sentence.
+
+`)
+
+	if sctx.Room != "" {
+		sb.WriteString(fmt.Sprintf(`ROOM: The microphone that heard this request is in the %q room. When the user doesn't name a room ("turn on the lights", "make it cozy"), act on the devices in %q. Act on other rooms only when the user names them or asks for the whole home.
+
+`, sctx.Room, sctx.Room))
+	}
 
 	// Color control instructions.
-	sb.WriteString("COLOR CONTROL: To change a light's color, use property \"color\" with a JSON object value.\n")
+	sb.WriteString("COLOR CONTROL: To change a light's color, use the setting \"color\" with a JSON object value.\n")
 	sb.WriteString("  Examples: {\"hex\":\"#FF0000\"} for red, {\"hue\":120,\"saturation\":254} for green.\n")
 	sb.WriteString("  Do NOT set hue or saturation as separate properties — always combine them under \"color\".\n")
 	sb.WriteString("  Common colors: red=#FF0000, green=#00FF00, blue=#0000FF, yellow=#FFFF00,\n")
@@ -656,6 +801,59 @@ func buildSystemPrompt(devices []IntentDevice) string {
 		sb.WriteString("    " + strings.Join(props, " | ") + "\n")
 	}
 	return sb.String()
+}
+
+// Writing systems used by the languages offered in the settings. Latin is always accepted
+// (names, brands and loanwords show up in Latin script in any language).
+var languageScripts = map[string][]*unicode.RangeTable{
+	"english": {unicode.Latin}, "french": {unicode.Latin}, "spanish": {unicode.Latin},
+	"german": {unicode.Latin}, "italian": {unicode.Latin}, "portuguese": {unicode.Latin},
+	"dutch": {unicode.Latin}, "polish": {unicode.Latin},
+	"russian":  {unicode.Cyrillic},
+	"arabic":   {unicode.Arabic},
+	"hindi":    {unicode.Devanagari},
+	"chinese":  {unicode.Han},
+	"japanese": {unicode.Hiragana, unicode.Katakana, unicode.Han},
+	"korean":   {unicode.Hangul, unicode.Han},
+}
+
+var detectableScripts = []*unicode.RangeTable{
+	unicode.Hangul, unicode.Hiragana, unicode.Katakana, unicode.Han, unicode.Cyrillic,
+	unicode.Arabic, unicode.Devanagari, unicode.Thai, unicode.Hebrew, unicode.Greek,
+}
+
+// foreignSpeech reports whether a transcript is clearly in a language the household doesn't speak:
+// at least two words written in a script none of the selected languages use. A single such word
+// is let through, because the transcriber sometimes writes a lone "Sumika" as スミカ or 수미카.
+// Languages written in Latin script can't be told apart this way; the prompt handles those.
+func foreignSpeech(transcript string, languages []string) bool {
+	if len(languages) == 0 {
+		return false
+	}
+	allowed := []*unicode.RangeTable{unicode.Latin}
+	for _, lang := range languages {
+		scripts, ok := languageScripts[strings.ToLower(strings.TrimSpace(lang))]
+		if !ok {
+			return false // unknown language: don't guess which scripts it uses
+		}
+		allowed = append(allowed, scripts...)
+	}
+
+	foreignWords := 0
+	for _, word := range strings.FieldsFunc(transcript, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsPunct(r)
+	}) {
+		for _, r := range word {
+			if !unicode.IsLetter(r) || unicode.In(r, allowed...) {
+				continue
+			}
+			if unicode.In(r, detectableScripts...) {
+				foreignWords++
+				break
+			}
+		}
+	}
+	return foreignWords >= 2
 }
 
 func filterNonEmpty(ss []string) []string {

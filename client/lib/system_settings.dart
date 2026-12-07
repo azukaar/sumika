@@ -454,6 +454,136 @@ class _SystemSettingsPageState extends ConsumerState<SystemSettingsPage> {
     });
   }
 
+  // Languages offered in the voice language selector (names are passed to the AI as-is)
+  static const List<String> _voiceLanguages = [
+    'English', 'French', 'Spanish', 'German', 'Italian', 'Portuguese', 'Dutch',
+    'Polish', 'Russian', 'Arabic', 'Hindi', 'Chinese', 'Japanese', 'Korean',
+  ];
+
+  void _updateVoiceRoom(String? room) {
+    if (_voiceConfig == null) return;
+    setState(() {
+      _voiceConfig!['room'] = room ?? '';
+      _hasVoiceChanges = true;
+      _errorMessage = null;
+      _successMessage = null;
+    });
+  }
+
+  void _toggleVoiceLanguage(String language, bool selected) {
+    if (_voiceConfig == null) return;
+    setState(() {
+      final languages = List<String>.from(_voiceConfig!['languages'] ?? const []);
+      if (selected) {
+        if (!languages.contains(language)) languages.add(language);
+      } else {
+        languages.remove(language);
+      }
+      _voiceConfig!['languages'] = languages;
+      _hasVoiceChanges = true;
+      _errorMessage = null;
+      _successMessage = null;
+    });
+  }
+
+  Widget _buildVoiceCard(String label, IconData icon, String help, Widget child) {
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Theme.of(context).colorScheme.surfaceContainerHighest.withOpacity(0.3),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: Theme.of(context).colorScheme.outline.withOpacity(0.1),
+          width: 1,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(icon, size: 20, color: Theme.of(context).colorScheme.primary),
+              const SizedBox(width: 8),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                  color: Theme.of(context).colorScheme.onSurface,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            help,
+            style: TextStyle(
+              fontSize: 12,
+              color: Theme.of(context).colorScheme.onSurface.withOpacity(0.6),
+            ),
+          ),
+          const SizedBox(height: 8),
+          child,
+        ],
+      ),
+    );
+  }
+
+  Widget _buildVoiceRoomSelector() {
+    final zones = ref.watch(allZonesProvider).valueOrNull ?? const <String>[];
+    final current = (_voiceConfig!['room'] ?? '').toString();
+    // Keep a saved room selectable even if the zone was renamed or deleted
+    final options = [...zones, if (current.isNotEmpty && !zones.contains(current)) current];
+
+    return _buildVoiceCard(
+      'Microphone room',
+      Icons.meeting_room_rounded,
+      'Requests that don\'t name a room apply to this room.',
+      DropdownButtonFormField<String>(
+        value: current,
+        decoration: InputDecoration(
+          border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+          contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        ),
+        items: [
+          const DropdownMenuItem<String>(value: '', child: Text('None', style: TextStyle(fontSize: 14))),
+          ...options.map((zone) => DropdownMenuItem<String>(
+                value: zone,
+                child: Text(zone, style: const TextStyle(fontSize: 14)),
+              )),
+        ],
+        onChanged: (value) {
+          if (value != current) _updateVoiceRoom(value);
+        },
+      ),
+    );
+  }
+
+  Widget _buildVoiceLanguageSelector() {
+    final selected = List<String>.from(_voiceConfig!['languages'] ?? const []);
+    // Keep languages saved outside the preset list visible so they can be removed
+    final options = [..._voiceLanguages, ...selected.where((l) => !_voiceLanguages.contains(l))];
+
+    return _buildVoiceCard(
+      'Languages',
+      Icons.translate_rounded,
+      selected.isEmpty
+          ? 'Any language is accepted. Select the languages you speak to ignore everything else (e.g. TV in other languages).'
+          : 'Speech in other languages is ignored (e.g. TV or films).',
+      Wrap(
+        spacing: 8,
+        runSpacing: 8,
+        children: options
+            .map((language) => FilterChip(
+                  label: Text(language),
+                  selected: selected.contains(language),
+                  onSelected: (value) => _toggleVoiceLanguage(language, value),
+                ))
+            .toList(),
+      ),
+    );
+  }
+
   Future<void> _saveVoiceConfig() async {
     if (_currentUrl == null || _voiceConfig == null) return;
 
@@ -803,6 +933,11 @@ class _SystemSettingsPageState extends ConsumerState<SystemSettingsPage> {
               'output',
             ),
           ],
+
+          const SizedBox(height: 12),
+          _buildVoiceRoomSelector(),
+          const SizedBox(height: 12),
+          _buildVoiceLanguageSelector(),
 
           const SizedBox(height: 16),
 

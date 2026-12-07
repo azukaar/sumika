@@ -490,7 +490,10 @@ func (vr *VoiceRunner) startOpenAISession(apiKey string, restartPython func(), r
     }
 
     cfg := config.GetConfig()
-    session := NewOpenAISession(apiKey, intents.Devices, cfg.Voice.EchoCancellation)
+    session := NewOpenAISession(apiKey, intents.Devices, SessionContext{
+        Room:      cfg.Voice.Room,
+        Languages: cfg.Voice.Languages,
+    }, cfg.Voice.EchoCancellation)
 
     // Wire callbacks through the existing VoiceRunner callback chain.
     session.OnCommand = func(cmd types.DeviceCommand) {

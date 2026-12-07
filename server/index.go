@@ -84,6 +84,7 @@ func main() {
 		r.HandleFunc("/api/zigbee2mqtt/set/{device}", zigbee2mqtt.API_SetDeviceState)
 		r.HandleFunc("/api/zigbee2mqtt/get/{device}", zigbee2mqtt.API_ReloadDeviceState).Methods("POST")
 		r.HandleFunc("/api/zigbee2mqtt/remove/{device}", zigbee2mqtt.API_RemoveDevice).Methods("DELETE")
+		r.HandleFunc("/api/zigbee2mqtt/ota/{action}/{device}", zigbee2mqtt.API_RequestOTA).Methods("POST")
 
 		r.HandleFunc("/api/manage/get-by-zone/{zone}", httpHandlers.API_GetDeviceByZone)
 		r.HandleFunc("/api/manage/set-zones/{device}", httpHandlers.API_SetDeviceZones).Methods("POST")

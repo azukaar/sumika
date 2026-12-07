@@ -85,3 +85,24 @@ func API_ReloadDeviceState(w http.ResponseWriter, r *http.Request) {
 	ReloadDeviceState(deviceName)
 	writeSuccess(w, "Device state refresh requested")
 }
+// API_RequestOTA starts an OTA "check" or "update" for a device. It returns as
+// soon as the request is sent: the outcome is pushed to clients over the
+// WebSocket as an "ota_response" event, and progress through the device state.
+func API_RequestOTA(w http.ResponseWriter, r *http.Request) {
+	deviceName, ok := getRequiredPathParam(r, w, "device")
+	if !ok {
+		return
+	}
+	action, ok := getRequiredPathParam(r, w, "action")
+	if !ok {
+		return
+	}
+
+	if err := RequestOTA(deviceName, action); err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+	writeSuccess(w, "OTA "+action+" requested")
+}

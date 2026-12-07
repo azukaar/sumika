@@ -291,6 +291,19 @@ class ZigbeeService {
     }
   }
 
+  /// Asks Zigbee2MQTT to check for ("check") or install ("update") new firmware.
+  /// Returns once the request is sent; the outcome arrives as an [OtaResponse]
+  /// over the WebSocket and progress through the device's `update` state.
+  Future<void> requestOta(String deviceId, String action) async {
+    final url = await baseZigbeeUrl;
+    final response = await http.post(
+      Uri.parse('$url/ota/$action/${Uri.encodeComponent(deviceId)}'),
+    );
+    if (response.statusCode != 200) {
+      throw Exception('Failed to request firmware $action: ${response.statusCode}');
+    }
+  }
+
   Future<bool> removeDevice(String deviceId) async {
     try {
       final url = await baseZigbeeUrl;
@@ -572,6 +585,10 @@ class DevicesNotifier extends StateNotifier<AsyncValue<List<Device>>> {
       loadDevices();
     }
     return success;
+  }
+
+  Future<void> requestOta(String deviceId, String action) {
+    return _service.requestOta(deviceId, action);
   }
 
   Future<void> refreshDeviceState(String deviceId) async {

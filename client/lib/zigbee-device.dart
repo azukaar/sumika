@@ -7,6 +7,7 @@ import './zone-widget.dart';
 import './device_metadata_widget.dart';
 import './utils/device_utils.dart';
 import './app_mode.dart';
+import './firmware_update_widget.dart';
 
 class ZigbeeDevicePage extends ConsumerStatefulWidget {
   const ZigbeeDevicePage({super.key});
@@ -275,6 +276,8 @@ class _ZigbeeDevicesPagetate extends ConsumerState<ZigbeeDevicePage> {
                         ),
                         ZoneManagementWidget(device: device),
                         DeviceMetadataWidget(key: ValueKey(device.friendlyName), device: device),
+                        if (FirmwareUpdateWidget.appliesTo(device))
+                          FirmwareUpdateWidget(key: ValueKey('firmware-${device.friendlyName}'), device: device),
                         // Device Controls Card
                         Container(
                           constraints: const BoxConstraints(maxWidth: 600),

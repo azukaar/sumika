@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/azukaar/sumika/server/MQTT"
@@ -335,9 +337,97 @@ func ReloadDeviceState(deviceName string) {
 	utils.Debug(fmt.Sprintf("Requested device state refresh for: %s", deviceName))
 }
 
+// OTA firmware updates. Zigbee2MQTT reports progress through the device state
+// ("update": {state, installed_version, latest_version, progress, remaining}),
+// which already reaches clients as device updates. The request/response pair
+// below only starts an operation and reports its final outcome.
+
+// otaTransactions maps the transaction id sent with an OTA request to the device
+// it targets: Zigbee2MQTT error responses do not include the device id.
+var otaTransactions sync.Map
+
+var otaTransactionCounter atomic.Uint64
+
+// RequestOTA asks Zigbee2MQTT to "check" for or "update" (install) new firmware
+// for a device. The result arrives later on bridge/response/device/ota_update/<action>.
+func RequestOTA(deviceName, action string) error {
+	if action != "check" && action != "update" {
+		return fmt.Errorf("unknown OTA action: %s", action)
+	}
+	transaction := fmt.Sprintf("sumika-ota-%d", otaTransactionCounter.Add(1))
+	otaTransactions.Store(transaction, deviceName)
+	payload := map[string]interface{}{
+		"id":          deviceName,
+		"transaction": transaction,
+	}
+	MQTT.Publish("zb2m-sumika/bridge/request/device/ota_update/"+action, toJSON(payload))
+	utils.Log(fmt.Sprintf("Requested OTA %s for device: %s", action, deviceName))
+	return nil
+}
+
+// handleOTAResponse relays Zigbee2MQTT's answer to an OTA request to clients as
+// an "ota_response" event.
+func handleOTAResponse(topic string, payload []byte) {
+	event, err := parseOTAResponse(topic, payload)
+	if err != nil {
+		utils.Warn(fmt.Sprintf("Invalid OTA response on %s: %v", topic, err))
+		return
+	}
+
+	if event["status"] == "ok" {
+		utils.Log(fmt.Sprintf("OTA %s for %s succeeded", event["action"], event["device_name"]))
+	} else {
+		utils.Warn(fmt.Sprintf("OTA %s for %s failed: %v", event["action"], event["device_name"], event["error"]))
+	}
+	realtime.BroadcastEvent("ota_response", event)
+}
+
+// parseOTAResponse turns a bridge/response/device/ota_update/<action> message
+// into the "ota_response" event sent to clients. Error responses carry no
+// device id, so the device is recovered from the request's transaction id.
+func parseOTAResponse(topic string, payload []byte) (map[string]interface{}, error) {
+	parts := strings.Split(topic, "/")
+	action := parts[len(parts)-1]
+
+	var response struct {
+		Data        map[string]interface{} `json:"data"`
+		Status      string                 `json:"status"`
+		Error       string                 `json:"error"`
+		Transaction interface{}            `json:"transaction"`
+	}
+	if err := json.Unmarshal(payload, &response); err != nil {
+		return nil, err
+	}
+
+	deviceName := ""
+	if id, ok := response.Data["id"].(string); ok {
+		deviceName = id
+	}
+	if transaction, ok := response.Transaction.(string); ok {
+		if name, found := otaTransactions.LoadAndDelete(transaction); found && deviceName == "" {
+			deviceName = name.(string)
+		}
+	}
+
+	event := map[string]interface{}{
+		"action":      action,
+		"device_name": deviceName,
+		"status":      response.Status,
+	}
+	if response.Error != "" {
+		event["error"] = response.Error
+	}
+	if available, ok := response.Data["update_available"].(bool); ok {
+		event["update_available"] = available
+	}
+	return event, nil
+}
+
 var DeviceList []Device
 
 func Init() {
+	MQTT.Subscribe("zb2m-sumika/bridge/response/device/ota_update/+", handleOTAResponse)
+
 	MQTT.Subscribe("zb2m-sumika/bridge/devices", func(topic string, payload []byte) {
 		// Debug: Save broadcast message
 		debugSaveMQTTMessage("broadcast", topic, payload)

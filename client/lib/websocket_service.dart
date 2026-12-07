@@ -40,11 +40,14 @@ class WebSocketService {
       StreamController<WebSocketConnectionState>.broadcast();
   final StreamController<String> _errorController =
       StreamController<String>.broadcast();
+  final StreamController<OtaResponse> _otaResponseController =
+      StreamController<OtaResponse>.broadcast();
 
   // Public getters
   Stream<DeviceUpdate> get deviceUpdates => _deviceUpdateController.stream;
   Stream<WebSocketConnectionState> get connectionState => _connectionStateController.stream;
   Stream<String> get errors => _errorController.stream;
+  Stream<OtaResponse> get otaResponses => _otaResponseController.stream;
   WebSocketConnectionState get currentState => _connectionState;
   bool get isConnected => _connectionState == WebSocketConnectionState.connected;
 
@@ -138,6 +141,9 @@ class WebSocketService {
     switch (messageType) {
       case 'device_update':
         _handleDeviceUpdate(data);
+        break;
+      case 'ota_response':
+        _otaResponseController.add(OtaResponse.fromJson(data));
         break;
       case 'ping':
         _handlePing(data);
@@ -292,6 +298,7 @@ class WebSocketService {
       _deviceUpdateController.close();
       _connectionStateController.close();
       _errorController.close();
+      _otaResponseController.close();
     }
   }
 
@@ -378,6 +385,33 @@ class DeviceUpdate {
   @override
   String toString() {
     return 'DeviceUpdate(type: $type, deviceName: $deviceName, timestamp: $timestamp)';
+  }
+}
+
+/// Outcome of a firmware (OTA) check or update request, relayed from Zigbee2MQTT.
+class OtaResponse {
+  final String action; // "check" or "update"
+  final String deviceName;
+  final bool ok;
+  final String? error;
+  final bool? updateAvailable;
+
+  OtaResponse({
+    required this.action,
+    required this.deviceName,
+    required this.ok,
+    this.error,
+    this.updateAvailable,
+  });
+
+  factory OtaResponse.fromJson(Map<String, dynamic> json) {
+    return OtaResponse(
+      action: json['action'] as String? ?? '',
+      deviceName: json['device_name'] as String? ?? '',
+      ok: json['status'] == 'ok',
+      error: json['error'] as String?,
+      updateAvailable: json['update_available'] as bool?,
+    );
   }
 }
 
